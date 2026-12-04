@@ -23,7 +23,8 @@ suite('LanguageServer with the real language client', () => {
     let originalLspModule: NodeModule | undefined;
     let originalPort: string | undefined;
     let originalApi: Map<string, any>;
-    let initialize: () => Promise<any>;
+    let initialize: (params?: any) => Promise<any>;
+    let onWatchedFiles: (params: any) => void;
     let initialized: Promise<void>;
     let notifyInitialized: () => void;
     let messages: sinon.SinonStub;
@@ -86,15 +87,17 @@ suite('LanguageServer with the real language client', () => {
         sockets = [];
         initialized = new Promise(resolve => { notifyInitialized = resolve; });
         initialize = () => new Promise(() => { });
+        onWatchedFiles = () => { };
         server = net.createServer(socket => {
             sockets.push(socket);
             const connection = rpc.createMessageConnection(new rpc.StreamMessageReader(socket), new rpc.StreamMessageWriter(socket));
             connections.push(connection);
-            connection.onRequest('initialize', () => {
+            connection.onRequest('initialize', params => {
                 notifyInitialized();
-                return initialize();
+                return initialize(params);
             });
             connection.onRequest('shutdown', () => null);
+            connection.onNotification('workspace/didChangeWatchedFiles', params => onWatchedFiles(params));
             connection.onNotification('exit', () => socket.end());
             connection.onClose(() => connection.dispose());
             connection.listen();
@@ -229,6 +232,39 @@ suite('LanguageServer with the real language client', () => {
         assert.strictEqual(sockets.length, 1);
         await lsp.shutdown('test cleanup');
         assert.strictEqual(diagnostics.size, 0);
+    });
+
+    test('leaves config file watching to VS Code so bx-lsp skips its polling watcher', async () => {
+        const watcherEvents = new EventEmitter();
+        const event = (name: string) => (listener: (uri: unknown) => void, _thisArgs?: unknown, disposables?: { dispose(): void }[]) => {
+            watcherEvents.on(name, listener);
+            const disposable = { dispose: () => { watcherEvents.off(name, listener); } };
+            disposables?.push(disposable);
+            return disposable;
+        };
+        const dispose = sinon.spy();
+        const createWatcher = sinon.stub(vscode.workspace, 'createFileSystemWatcher').returns({
+            onDidCreate: event('create'), onDidChange: event('change'), onDidDelete: event('delete'), dispose
+        });
+        let params: any;
+        initialize = async initializeParams => {
+            params = initializeParams;
+            return { capabilities: {} };
+        };
+
+        await lsp.startLSP();
+
+        assert.strictEqual(params.capabilities.workspace.didChangeWatchedFiles.dynamicRegistration, false);
+        assert.strictEqual(createWatcher.callCount, 1);
+        assert.strictEqual(createWatcher.firstCall.args[0], '**/{.bxlint.json,boxlang.json,.gitignore,.bxformat.json,.cfformat.json}');
+
+        const forwarded = new Promise(resolve => { onWatchedFiles = resolve; });
+        watcherEvents.emit('change', { toString: () => 'file:///workspace/.bxlint.json' });
+        assert.deepStrictEqual(await forwarded, { changes: [{ uri: 'file:///workspace/.bxlint.json', type: 2 }] });
+
+        await lsp.shutdown('test cleanup');
+        assert.strictEqual(dispose.callCount, 1);
+        assert.strictEqual(watcherEvents.listenerCount('change'), 0, 'stopped client kept its watcher listeners');
     });
 
     test('cancellation rejects startup without leaking a library promise rejection', async () => {

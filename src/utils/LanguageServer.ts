@@ -3,7 +3,7 @@ import fs from "fs/promises";
 import net from "net";
 import path from "path";
 import * as vscode from "vscode";
-import { CloseAction, ErrorAction, LanguageClient, LanguageClientOptions, ServerOptions } from "vscode-languageclient/node";
+import { CloseAction, ErrorAction, LanguageClient, LanguageClientOptions, ServerOptions, StaticFeature } from "vscode-languageclient/node";
 import { getExtensionContext } from "../context";
 import { setLSPStatus } from "../features/statusBar";
 import { startLSPProcess } from "./BoxLang";
@@ -54,7 +54,43 @@ const CREATE_FORMATTER_CONFIG_CONTEXT_KEY = "boxlang.supportsCreateFormatterConf
 const CONVERT_CFFORMAT_CONFIG_COMMAND = "boxlang.convertCFFormatConfig";
 const CONVERT_CFFORMAT_CONFIG_CONTEXT_KEY = "boxlang.supportsConvertCFFormatConfig";
 
+// bx-lsp (1.6 through at least 1.17) reacts to the client supporting dynamic
+// didChangeWatchedFiles registration by asking VS Code to watch its config files
+// AND starting its own java.nio WatchService on every folder of the workspace.
+// The JDK has no native watcher on macOS and polls each folder every 2 seconds,
+// which keeps a CPU core busy in large workspaces (node_modules, upload storage)
+// and ignores files.watcherExclude. Both watchers only look for the files below,
+// so we report no dynamic registration, which makes the server skip both, and
+// forward the same events from a VS Code watcher instead.
+const LSP_CONFIG_FILE_GLOB = "**/{.bxlint.json,boxlang.json,.gitignore,.bxformat.json,.cfformat.json}";
+let lspConfigFileWatcher: vscode.FileSystemWatcher | undefined;
+
+const clientSideFileWatchingFeature: StaticFeature = {
+    fillClientCapabilities: capabilities => {
+        const didChangeWatchedFiles = capabilities.workspace?.didChangeWatchedFiles;
+        if (didChangeWatchedFiles) {
+            didChangeWatchedFiles.dynamicRegistration = false;
+        }
+    },
+    initialize: () => undefined,
+    getState: () => ({ kind: "static" }),
+    clear: () => undefined
+};
+
+function getLSPConfigFileWatcher() {
+    // Clients come and go on restart; each hooks its own listeners on start and
+    // drops them when it stops, so one watcher serves them all.
+    lspConfigFileWatcher ??= vscode.workspace.createFileSystemWatcher(LSP_CONFIG_FILE_GLOB);
+    return lspConfigFileWatcher;
+}
+
 class BoxLangLanguageClient extends LanguageClient {
+    protected registerBuiltinFeatures(): void {
+        super.registerBuiltinFeatures();
+        // Registered last so it runs after the built-in watcher feature fills its capabilities.
+        this.registerFeature(clientSideFileWatchingFeature);
+    }
+
     error(message: string, data?: any, showNotification: boolean | 'force' = true): void {
         // The library's start() error path bypasses errorHandler.handled.
         super.error(message, data, intentionallyClosedClients.has(this) ? false : showNotification);
@@ -422,6 +458,8 @@ export function shutdown(reason = "unspecified"): Promise<void> {
     return scheduleLifecycleOperation(`shutdown(${reason})`, async () => {
         logLanguageServer(`shutdown() stopping language server id=${requestId}`);
         await stop();
+        lspConfigFileWatcher?.dispose();
+        lspConfigFileWatcher = undefined;
     });
 }
 
@@ -768,7 +806,8 @@ async function startLSPNow(startRequestId: number, reason: string): Promise<Lang
         documentSelector: [
             { scheme: "file", language: "boxlang" },
             { scheme: "file", language: "cfml" }
-        ]
+        ],
+        synchronize: { fileEvents: getLSPConfigFileWatcher() }
     };
 
     let nextClient!: LanguageClient;

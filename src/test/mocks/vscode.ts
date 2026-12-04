@@ -138,6 +138,12 @@ const mockVSCode = {
             inspect: () => undefined,
             update: () => Promise.resolve()
         }),
+        createFileSystemWatcher: () => ({
+            onDidCreate: () => ({ dispose: () => {} }),
+            onDidChange: () => ({ dispose: () => {} }),
+            onDidDelete: () => ({ dispose: () => {} }),
+            dispose: () => {}
+        }),
         workspaceFolders: []
     },
     ProgressLocation: {

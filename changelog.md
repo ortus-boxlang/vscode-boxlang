@@ -4,6 +4,7 @@
 
 - BLIDE-106 add BoxLang snippets
 - BLIDE-265 Enable exporting of miniserver files to the project
+- Stop the language server from polling every workspace folder for config file changes. VS Code now watches `.bxlint.json`, `boxlang.json`, `.gitignore`, `.bxformat.json` and `.cfformat.json` and forwards the changes, so the LSP no longer keeps a CPU core busy in large workspaces on macOS.
 
 ## [1.32.1] - 2026-10-16
 
